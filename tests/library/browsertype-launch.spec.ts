@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+import fs from 'fs';
+import os from 'os';
 import { playwrightTest as it, expect } from '../config/browserTest';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { kTargetClosedErrorMessage } from '../config/errors';
@@ -140,4 +142,19 @@ it('BT-017 should allow await using', async ({ browserType, nodeVersion }) => {
     expect(await c.clearCookies().catch(e => e.message)).toContain(kTargetClosedErrorMessage);
   }
   expect(b.isConnected()).toBeFalsy();
+});
+
+it('BT-018 should clean up temporary directories when launch fails before spawning', async ({ browserType, mode }) => {
+  it.skip(mode !== 'default');
+
+  const listTempDirs = () => new Set(
+    fs.readdirSync(os.tmpdir()).filter(name => name.startsWith('playwright-artifacts-') || name.startsWith('playwright_'))
+  );
+  const before = listTempDirs();
+
+  const missingExeError = await browserType.launch({ executablePath: 'random-invalid-path-44724' }).catch(e => e);
+  expect(missingExeError?.message).toContain('Failed to launch');
+
+  const afterMissingExe = [...listTempDirs()].filter(name => !before.has(name));
+  expect(afterMissingExe).toEqual([]);
 });

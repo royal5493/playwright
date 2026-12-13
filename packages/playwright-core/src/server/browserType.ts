@@ -22,7 +22,7 @@ import { assert } from '@isomorphic/assert';
 import { ManualPromise } from '@isomorphic/manualPromise';
 import { DEFAULT_PLAYWRIGHT_TIMEOUT } from '@isomorphic/time';
 import { debugMode } from '@utils/debug';
-import { existsAsync } from '@utils/fileUtils';
+import { existsAsync, removeFolders } from '@utils/fileUtils';
 import { envArrayToObject, launchProcess } from '@utils/processLauncher';
 import { RecentLogsCollector } from '@utils/debugLogger';
 import { normalizeProxySettings, validateBrowserContextOptions } from './browserContext';
@@ -153,46 +153,51 @@ export abstract class BrowserType extends SdkObject {
       args = [],
     } = options;
     const tempDirectories: string[] = [];
-    let artifactsDir: string;
-    if (options.artifactsDir) {
-      artifactsDir = options.artifactsDir;
-    } else {
-      artifactsDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'playwright-artifacts-'));
-      tempDirectories.push(artifactsDir);
+    try {
+      let artifactsDir: string;
+      if (options.artifactsDir) {
+        artifactsDir = options.artifactsDir;
+      } else {
+        artifactsDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'playwright-artifacts-'));
+        tempDirectories.push(artifactsDir);
+      }
+
+      if (userDataDir) {
+        assert(path.isAbsolute(userDataDir), 'userDataDir must be an absolute path');
+        // Firefox bails if the profile directory does not exist, Chrome creates it. We ensure consistent behavior here.
+        if (!await existsAsync(userDataDir))
+          await fs.promises.mkdir(userDataDir, { recursive: true, mode: 0o700 });
+      } else {
+        userDataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `playwright_${this._name}dev_profile-`));
+        tempDirectories.push(userDataDir);
+      }
+      await this.prepareUserDataDir(options, userDataDir);
+
+      const browserArguments: string[] = [];
+      if (ignoreAllDefaultArgs)
+        browserArguments.push(...args);
+      else if (ignoreDefaultArgs)
+        browserArguments.push(...(await this.defaultArgs(options, isPersistent, userDataDir)).filter(arg => ignoreDefaultArgs.indexOf(arg) === -1));
+      else
+        browserArguments.push(...await this.defaultArgs(options, isPersistent, userDataDir));
+
+      let executable: string;
+      const customExecutablePath = await this.resolveExecutablePath(options);
+      if (customExecutablePath) {
+        executable = customExecutablePath;
+      } else {
+        const registryExecutable = registry.findExecutable(this.getExecutableName(options));
+        if (!registryExecutable || registryExecutable.browserName !== this._name)
+          throw new Error(`Unsupported ${this._name} channel "${options.channel}"`);
+        executable = registryExecutable.executablePathOrDie(this.attribution.playwright.options.sdkLanguage);
+        await registry.validateHostRequirementsForExecutablesIfNeeded([registryExecutable], this.attribution.playwright.options.sdkLanguage);
+      }
+
+      return { executable, browserArguments, userDataDir, artifactsDir, tempDirectories };
+    } catch (error) {
+      await removeFolders(tempDirectories);
+      throw error;
     }
-
-    if (userDataDir) {
-      assert(path.isAbsolute(userDataDir), 'userDataDir must be an absolute path');
-      // Firefox bails if the profile directory does not exist, Chrome creates it. We ensure consistent behavior here.
-      if (!await existsAsync(userDataDir))
-        await fs.promises.mkdir(userDataDir, { recursive: true, mode: 0o700 });
-    } else {
-      userDataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `playwright_${this._name}dev_profile-`));
-      tempDirectories.push(userDataDir);
-    }
-    await this.prepareUserDataDir(options, userDataDir);
-
-    const browserArguments: string[] = [];
-    if (ignoreAllDefaultArgs)
-      browserArguments.push(...args);
-    else if (ignoreDefaultArgs)
-      browserArguments.push(...(await this.defaultArgs(options, isPersistent, userDataDir)).filter(arg => ignoreDefaultArgs.indexOf(arg) === -1));
-    else
-      browserArguments.push(...await this.defaultArgs(options, isPersistent, userDataDir));
-
-    let executable: string;
-    const customExecutablePath = await this.resolveExecutablePath(options);
-    if (customExecutablePath) {
-      executable = customExecutablePath;
-    } else {
-      const registryExecutable = registry.findExecutable(this.getExecutableName(options));
-      if (!registryExecutable || registryExecutable.browserName !== this._name)
-        throw new Error(`Unsupported ${this._name} channel "${options.channel}"`);
-      executable = registryExecutable.executablePathOrDie(this.attribution.playwright.options.sdkLanguage);
-      await registry.validateHostRequirementsForExecutablesIfNeeded([registryExecutable], this.attribution.playwright.options.sdkLanguage);
-    }
-
-    return { executable, browserArguments, userDataDir, artifactsDir, tempDirectories };
   }
 
   private async _launchProcess(progress: Progress, options: types.LaunchOptions, isPersistent: boolean, browserLogsCollector: RecentLogsCollector, userDataDir?: string): Promise<{ browserProcess: BrowserProcess, artifactsDir: string, userDataDir: string, transport: ConnectionTransport, wsEndpoint?: string }> {
@@ -203,7 +208,22 @@ export abstract class BrowserType extends SdkObject {
     } = options;
 
     const env = options.env ? envArrayToObject(options.env) : process.env;
-    const prepared = await progress.race(this._prepareToLaunch(options, isPersistent, userDataDir));
+    const preparePromise = this._prepareToLaunch(options, isPersistent, userDataDir);
+    let prepared: Awaited<ReturnType<BrowserType['_prepareToLaunch']>>;
+    try {
+      prepared = await progress.race(preparePromise);
+    } catch (error) {
+      void preparePromise.then(p => removeFolders(p.tempDirectories), () => {});
+      throw error;
+    }
+
+    let amendedEnv: NodeJS.ProcessEnv;
+    try {
+      amendedEnv = this.amendEnvironment(env, prepared.userDataDir, isPersistent, options);
+    } catch (error) {
+      await removeFolders(prepared.tempDirectories);
+      throw error;
+    }
 
     // Note: it is important to define these variables before launchProcess, so that we don't get
     // "Cannot access 'browserServer' before initialization" if something went wrong.
@@ -213,7 +233,7 @@ export abstract class BrowserType extends SdkObject {
     const { launchedProcess, gracefullyClose, kill } = await progress.race(launchProcess({
       command: prepared.executable,
       args: prepared.browserArguments,
-      env: this.amendEnvironment(env, prepared.userDataDir, isPersistent, options),
+      env: amendedEnv,
       handleSIGINT,
       handleSIGTERM,
       handleSIGHUP,
